@@ -114,6 +114,12 @@ type RouterRespondingTimeouts struct {
 	// WriteTimeout is the maximum duration before timing out writes of the response, including the wait for the backend.
 	// If zero, no timeout applies, and the entrypoint write timeout is lifted for the router.
 	WriteTimeout *ptypes.Duration `json:"writeTimeout,omitempty" toml:"writeTimeout,omitempty" yaml:"writeTimeout,omitempty" export:"true"`
+	// WriteStallTimeout is the maximum duration a write of the response may be blocked by the client not reading it.
+	// Unlike WriteTimeout, it does not bound the whole response. If zero, no timeout applies.
+	WriteStallTimeout ptypes.Duration `json:"writeStallTimeout,omitempty" toml:"writeStallTimeout,omitempty" yaml:"writeStallTimeout,omitempty" export:"true"`
+	// ContendedWriteStallTimeout is the WriteStallTimeout of a response while another one, on the same HTTP/2 or HTTP/3
+	// connection, cannot start being sent. If zero, no timeout applies.
+	ContendedWriteStallTimeout ptypes.Duration `json:"contendedWriteStallTimeout,omitempty" toml:"contendedWriteStallTimeout,omitempty" yaml:"contendedWriteStallTimeout,omitempty" export:"true"`
 }
 
 // +k8s:deepcopy-gen=true

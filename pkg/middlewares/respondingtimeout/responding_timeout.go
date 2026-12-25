@@ -30,12 +30,15 @@ type handler struct {
 	// readTimeout and writeTimeout are nil when unset: the entrypoint ones then apply.
 	readTimeout  *time.Duration
 	writeTimeout *time.Duration
+	// writeStallTimeout and contendedWriteStallTimeout are zero when they do not apply.
+	writeStallTimeout          time.Duration
+	contendedWriteStallTimeout time.Duration
 }
 
 // WrapHandler wraps a router handler to enforce the given responding timeouts, as an alice.Constructor.
 func WrapHandler(config dynamic.RouterRespondingTimeouts) alice.Constructor {
 	return func(next http.Handler) (http.Handler, error) {
-		if config.ReadTimeout == nil && config.WriteTimeout == nil {
+		if config.ReadTimeout == nil && config.WriteTimeout == nil && config.WriteStallTimeout <= 0 && config.ContendedWriteStallTimeout <= 0 {
 			return next, nil
 		}
 
@@ -45,7 +48,16 @@ func WrapHandler(config dynamic.RouterRespondingTimeouts) alice.Constructor {
 			return nil, fmt.Errorf("readTimeout (%s) must not be longer than writeTimeout (%s)", *config.ReadTimeout, *config.WriteTimeout)
 		}
 
-		h := &handler{next: next}
+		// The contended timeout would never be reached.
+		if config.WriteStallTimeout > 0 && config.ContendedWriteStallTimeout > config.WriteStallTimeout {
+			return nil, fmt.Errorf("contendedWriteStallTimeout (%s) must not be longer than writeStallTimeout (%s)", config.ContendedWriteStallTimeout, config.WriteStallTimeout)
+		}
+
+		h := &handler{
+			next:                       next,
+			writeStallTimeout:          max(0, time.Duration(config.WriteStallTimeout)),
+			contendedWriteStallTimeout: max(0, time.Duration(config.ContendedWriteStallTimeout)),
+		}
 
 		if config.ReadTimeout != nil {
 			h.readTimeout = new(time.Duration(*config.ReadTimeout))
@@ -62,6 +74,20 @@ func WrapHandler(config dynamic.RouterRespondingTimeouts) alice.Constructor {
 func (h *handler) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	// Both timeouts count from this instant: equal timeouts share a single deadline.
 	start := time.Now()
+
+	// The tunnel of an upgrade request (WebSocket, ...) is not written through the ResponseWriter.
+	if (h.writeStallTimeout > 0 || h.contendedWriteStallTimeout > 0) && !isUpgradeRequest(req) {
+		stall := newStallWriter(req.Context(), rw, h.writeStallTimeout, h.contendedWriteStallTimeout)
+		defer func() {
+			// Resets the stream, or closes the HTTP/1 connection. Returning normally could end the response as if it
+			// were complete, in which case the client would not give back its flow control window either.
+			if stall.release() {
+				panic(http.ErrAbortHandler)
+			}
+		}()
+
+		rw = stall
+	}
 
 	// These connection deadlines replace, for this request, the ones armed from the entrypoint respondingTimeouts.
 	rc := http.NewResponseController(rw)

@@ -209,6 +209,19 @@ func TestWrapHandler(t *testing.T) {
 			desc:     "readTimeout alone",
 			timeouts: dynamic.RouterRespondingTimeouts{ReadTimeout: new(ptypes.Duration(time.Second))},
 		},
+		{
+			desc:     "contendedWriteStallTimeout shorter than writeStallTimeout",
+			timeouts: dynamic.RouterRespondingTimeouts{WriteStallTimeout: ptypes.Duration(2 * time.Second), ContendedWriteStallTimeout: ptypes.Duration(time.Second)},
+		},
+		{
+			desc:        "contendedWriteStallTimeout longer than writeStallTimeout",
+			timeouts:    dynamic.RouterRespondingTimeouts{WriteStallTimeout: ptypes.Duration(time.Second), ContendedWriteStallTimeout: ptypes.Duration(2 * time.Second)},
+			expectedErr: true,
+		},
+		{
+			desc:     "contendedWriteStallTimeout alone",
+			timeouts: dynamic.RouterRespondingTimeouts{ContendedWriteStallTimeout: ptypes.Duration(time.Second)},
+		},
 	}
 
 	for _, test := range testCases {

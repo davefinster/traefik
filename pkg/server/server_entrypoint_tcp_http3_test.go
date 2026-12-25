@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	ptypes "github.com/traefik/paerser/types"
 	"github.com/traefik/traefik/v3/pkg/config/dynamic"
 	"github.com/traefik/traefik/v3/pkg/config/static"
+	"github.com/traefik/traefik/v3/pkg/middlewares/respondingtimeout"
 	tcprouter "github.com/traefik/traefik/v3/pkg/server/router/tcp"
 	"github.com/traefik/traefik/v3/pkg/server/service"
 	traefiktls "github.com/traefik/traefik/v3/pkg/tls"
@@ -608,4 +610,246 @@ func (c *clientSessionCache) Get(sessionKey string) (*tls.ClientSessionState, bo
 func (c *clientSessionCache) Put(sessionKey string, cs *tls.ClientSessionState) {
 	c.cache.Put(sessionKey, cs)
 	c.puts <- sessionKey
+}
+
+// startHTTPSEntryPoint starts an entry point serving HTTP/2 and HTTP/3, and returns its TCP and UDP addresses.
+func startHTTPSEntryPoint(t *testing.T, transport *static.EntryPointsTransport, handler http.Handler) (string, string) {
+	t.Helper()
+
+	certContent, err := localhostCert.Read()
+	require.NoError(t, err)
+
+	keyContent, err := localhostKey.Read()
+	require.NoError(t, err)
+
+	tlsCert, err := tls.X509KeyPair(certContent, keyContent)
+	require.NoError(t, err)
+
+	entryPoint, err := NewTCPEntryPoint(t.Context(), "foo", &static.EntryPoint{
+		Address:          "127.0.0.1:0",
+		Transport:        transport,
+		ForwardedHeaders: &static.ForwardedHeaders{},
+		HTTP2:            &static.HTTP2Config{},
+		HTTP3:            &static.HTTP3Config{},
+	}, nil, nil)
+	require.NoError(t, err)
+
+	router, err := tcprouter.NewRouter(nil)
+	require.NoError(t, err)
+
+	router.AddHTTPTLSConfig("*", &tls.Config{
+		Certificates: []tls.Certificate{tlsCert},
+		NextProtos:   []string{"h2", "http/1.1"},
+	}, traefiktls.DefaultTLSConfigName)
+	router.SetHTTPSHandler(handler, nil)
+
+	ctx := context.WithoutCancel(t.Context())
+	go entryPoint.Start(ctx)
+	entryPoint.SwitchRouter(router)
+	t.Cleanup(func() { entryPoint.Shutdown(ctx) })
+
+	return entryPoint.listener.Addr().String(), entryPoint.http3Server.http3conn.LocalAddr().String()
+}
+
+// endlessResponse writes until the response is cut off, and reports the error that ended it.
+func endlessResponse(writeErr chan<- error) http.Handler {
+	return http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		for {
+			if _, err := rw.Write(make([]byte, 32<<10)); err != nil {
+				writeErr <- err
+				return
+			}
+		}
+	})
+}
+
+// newHTTP3Client returns a client whose connections have the given flow control window, or the default one if zero.
+func newHTTP3Client(t *testing.T, window uint64) *http.Client {
+	t.Helper()
+
+	transport := &http3.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		QUICConfig: &quic.Config{
+			InitialConnectionReceiveWindow: window,
+			MaxConnectionReceiveWindow:     window,
+			InitialStreamReceiveWindow:     window,
+			MaxStreamReceiveWindow:         window,
+		},
+	}
+	t.Cleanup(func() { _ = transport.Close() })
+
+	return &http.Client{Transport: transport}
+}
+
+func TestHTTP3UnreadResponse(t *testing.T) {
+	testCases := []struct {
+		desc         string
+		writeTimeout time.Duration
+		router       dynamic.RouterRespondingTimeouts
+	}{
+		{
+			desc:         "entry point writeTimeout",
+			writeTimeout: 500 * time.Millisecond,
+		},
+		{
+			desc:   "router writeStallTimeout",
+			router: dynamic.RouterRespondingTimeouts{WriteStallTimeout: ptypes.Duration(500 * time.Millisecond)},
+		},
+	}
+
+	for _, test := range testCases {
+		t.Run(test.desc, func(t *testing.T) {
+			t.Parallel()
+
+			epConfig := &static.EntryPointsTransport{}
+			epConfig.SetDefaults()
+			epConfig.RespondingTimeouts.WriteTimeout = ptypes.Duration(test.writeTimeout)
+
+			writeErr := make(chan error, 1)
+			handler, err := respondingtimeout.WrapHandler(test.router)(endlessResponse(writeErr))
+			require.NoError(t, err)
+
+			_, addr := startHTTPSEntryPoint(t, epConfig, handler)
+
+			res, err := newHTTP3Client(t, 0).Get("https://" + addr)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = res.Body.Close() })
+
+			select {
+			case err := <-writeErr:
+				require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+			case <-time.After(10 * time.Second):
+				t.Fatal("the response was never cut off")
+			}
+
+			_, err = io.Copy(io.Discard, res.Body)
+			require.Error(t, err)
+		})
+	}
+}
+
+// TestHTTP3AbortedBackendResponse checks that a response the proxy could not copy to its end does not look complete.
+func TestHTTP3AbortedBackendResponse(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		_, _ = rw.Write(make([]byte, 64<<10))
+		_ = http.NewResponseController(rw).Flush()
+		panic(http.ErrAbortHandler)
+	}))
+	t.Cleanup(backend.Close)
+
+	backendURL, err := url.Parse(backend.URL)
+	require.NoError(t, err)
+
+	epConfig := &static.EntryPointsTransport{}
+	epConfig.SetDefaults()
+
+	_, addr := startHTTPSEntryPoint(t, epConfig, &httputil.ReverseProxy{
+		Rewrite:       func(req *httputil.ProxyRequest) { req.SetURL(backendURL) },
+		FlushInterval: -1,
+	})
+
+	res, err := newHTTP3Client(t, 0).Get("https://" + addr)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = res.Body.Close() })
+
+	_, err = io.Copy(io.Discard, res.Body)
+	require.Error(t, err)
+}
+
+// TestContendedWriteStallTimeout checks that the requests of a connection find each other: one the client does not
+// read uses up the flow control window of the connection, and is cut off once another one needs it.
+func TestContendedWriteStallTimeout(t *testing.T) {
+	const window = 128 << 10
+
+	testCases := []struct {
+		desc   string
+		client func(t *testing.T, tcpAddr, udpAddr string) (*http.Client, string)
+		// waitsForClose tells that the client gives back the window of a response cut off only once it is closed.
+		waitsForClose bool
+	}{
+		{
+			desc: "HTTP/2",
+			client: func(t *testing.T, tcpAddr, _ string) (*http.Client, string) {
+				t.Helper()
+
+				protocols := new(http.Protocols)
+				protocols.SetHTTP2(true)
+
+				client := &http.Client{Transport: &http.Transport{
+					TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+					Protocols:       protocols,
+					HTTP2:           &http.HTTP2Config{MaxReceiveBufferPerConnection: window, MaxReceiveBufferPerStream: 2 * window},
+				}}
+				t.Cleanup(client.CloseIdleConnections)
+
+				return client, tcpAddr
+			},
+			waitsForClose: true,
+		},
+		{
+			desc: "HTTP/3",
+			client: func(t *testing.T, _, udpAddr string) (*http.Client, string) {
+				t.Helper()
+
+				return newHTTP3Client(t, window), udpAddr
+			},
+		},
+	}
+
+	for _, test := range testCases {
+		t.Run(test.desc, func(t *testing.T) {
+			t.Parallel()
+
+			writeErr := make(chan error, 1)
+			mux := http.NewServeMux()
+			mux.Handle("/unread", endlessResponse(writeErr))
+			mux.HandleFunc("/needed", func(rw http.ResponseWriter, _ *http.Request) {
+				_, _ = rw.Write(make([]byte, window/2))
+			})
+
+			handler, err := respondingtimeout.WrapHandler(dynamic.RouterRespondingTimeouts{
+				ContendedWriteStallTimeout: ptypes.Duration(500 * time.Millisecond),
+			})(mux)
+			require.NoError(t, err)
+
+			epConfig := &static.EntryPointsTransport{}
+			epConfig.SetDefaults()
+
+			tcpAddr, udpAddr := startHTTPSEntryPoint(t, epConfig, handler)
+			client, addr := test.client(t, tcpAddr, udpAddr)
+
+			unread, err := client.Get("https://" + addr + "/unread")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = unread.Body.Close() })
+
+			// Alone on the connection, it is left waiting for the client.
+			select {
+			case err := <-writeErr:
+				t.Fatalf("the response was cut off while it held up no other: %v", err)
+			case <-time.After(2 * time.Second):
+			}
+
+			if test.waitsForClose {
+				go func() {
+					<-writeErr
+					_ = unread.Body.Close()
+				}()
+			}
+
+			// The unread response has no timeout: only the server can free the window.
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+addr+"/needed", http.NoBody)
+			require.NoError(t, err)
+
+			needed, err := client.Do(req)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = needed.Body.Close() })
+
+			body, err := io.ReadAll(needed.Body)
+			require.NoError(t, err)
+			assert.Len(t, body, window/2)
+		})
+	}
 }

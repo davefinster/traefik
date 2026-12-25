@@ -28,6 +28,8 @@
       [http.routers.Router0.respondingTimeouts]
         readTimeout = "42s"
         writeTimeout = "42s"
+        writeStallTimeout = "42s"
+        contendedWriteStallTimeout = "42s"
     [http.routers.Router1]
       entryPoints = ["foobar", "foobar"]
       middlewares = ["foobar", "foobar"]
@@ -54,6 +56,8 @@
       [http.routers.Router1.respondingTimeouts]
         readTimeout = "42s"
         writeTimeout = "42s"
+        writeStallTimeout = "42s"
+        contendedWriteStallTimeout = "42s"
   [http.services]
     [http.services.Service01]
       [http.services.Service01.failover]

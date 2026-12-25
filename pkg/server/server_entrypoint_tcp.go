@@ -29,6 +29,7 @@ import (
 	"github.com/traefik/traefik/v3/pkg/middlewares/contenttype"
 	"github.com/traefik/traefik/v3/pkg/middlewares/forwardedheaders"
 	"github.com/traefik/traefik/v3/pkg/middlewares/requestdecorator"
+	"github.com/traefik/traefik/v3/pkg/middlewares/respondingtimeout"
 	"github.com/traefik/traefik/v3/pkg/network"
 	"github.com/traefik/traefik/v3/pkg/observability/logs"
 	"github.com/traefik/traefik/v3/pkg/observability/metrics"
@@ -837,6 +838,7 @@ func newHTTPServer(ctx context.Context, ln net.Listener, configuration *static.E
 		ctx = kerberos.AddTransportOnContext(ctx)
 		// Same as above for the FastProxy connection pools, storing a dedicated pool in case of Kerberos or NTLM.
 		ctx = fast.AddConnPoolsOnContext(ctx)
+		ctx = respondingtimeout.AddClientConnOnContext(ctx)
 		transportConnContexts.add(ctx, c)
 
 		if tlsConn, ok := c.(*tls.Conn); ok {

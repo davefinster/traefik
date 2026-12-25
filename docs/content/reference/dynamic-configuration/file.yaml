@@ -33,6 +33,8 @@ http:
       respondingTimeouts:
         readTimeout: 42s
         writeTimeout: 42s
+        writeStallTimeout: 42s
+        contendedWriteStallTimeout: 42s
     Router1:
       entryPoints:
         - foobar
@@ -64,6 +66,8 @@ http:
       respondingTimeouts:
         readTimeout: 42s
         writeTimeout: 42s
+        writeStallTimeout: 42s
+        contendedWriteStallTimeout: 42s
   services:
     Service01:
       failover:

@@ -15,6 +15,7 @@ import (
 	"github.com/quic-go/quic-go/qlog"
 	"github.com/rs/zerolog/log"
 	"github.com/traefik/traefik/v3/pkg/config/static"
+	"github.com/traefik/traefik/v3/pkg/middlewares/respondingtimeout"
 	tcpmuxer "github.com/traefik/traefik/v3/pkg/muxer/tcp"
 	"github.com/traefik/traefik/v3/pkg/network"
 	"github.com/traefik/traefik/v3/pkg/proxy/fast"
@@ -102,6 +103,9 @@ func newHTTP3Server(ctx context.Context, name string, config *static.EntryPoint,
 	if readTimeout := time.Duration(config.Transport.RespondingTimeouts.ReadTimeout); readTimeout != 0 {
 		handler = withReadTimeout(ctx, handler, readTimeout)
 	}
+	if writeTimeout := time.Duration(config.Transport.RespondingTimeouts.WriteTimeout); writeTimeout != 0 {
+		handler = withWriteTimeout(ctx, handler, writeTimeout)
+	}
 
 	quicConfig := &quic.Config{
 		Allow0RTT: config.HTTP3.Allow0RTT,
@@ -132,6 +136,10 @@ func newHTTP3Server(ctx context.Context, name string, config *static.EntryPoint,
 			ctx = kerberos.AddTransportOnContext(ctx)
 			// Same as above for the FastProxy connection pools, storing a dedicated pool in case of Kerberos or NTLM.
 			ctx = fast.AddConnPoolsOnContext(ctx)
+			ctx = respondingtimeout.AddClientConnOnContext(ctx)
+			// httputil.ReverseProxy only aborts a response it fails to copy when it finds this key, which quic-go does
+			// not set. The response would otherwise end as if it were complete.
+			ctx = context.WithValue(ctx, http.ServerContextKey, httpsServer.Server)
 
 			// The dedicated round trippers and connection pools have to be released with the connection, whose context
 			// is canceled on close.
@@ -161,6 +169,16 @@ func newHTTP3Server(ctx context.Context, name string, config *static.EntryPoint,
 	})
 
 	return h3, nil
+}
+
+// withWriteTimeout bounds the response as http.Server.WriteTimeout does, which the HTTP/3 server has no equivalent of.
+func withWriteTimeout(ctx context.Context, next http.Handler, timeout time.Duration) http.Handler {
+	return http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		if err := http.NewResponseController(rw).SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+			log.Ctx(ctx).Error().Err(err).Msg("Failed to set HTTP3 write timeout")
+		}
+		next.ServeHTTP(rw, req)
+	})
 }
 
 func withReadTimeout(ctx context.Context, next http.Handler, timeout time.Duration) http.Handler {
